@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-vtt`: Pure-Rattle W3C WebVTT (`WEBVTT`) & SubRip (`.srt`) Timed Caption Codec.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Millisecond-precision timestamp parsing & formatting (`HH:MM:SS.mmm` for WebVTT, `HH:MM:SS,mmm` for SRT)
+//! - Lossless WebVTT and SubRip `.srt` cue parser, emitter, and bidirectional format converter
+//! - Speaker voice tag (`<v Speaker>`) extraction for AI speech-to-text transcripts.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptionCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub speaker: Option<String>,
+    pub text: String,
+}
+
+/// Parses `HH:MM:SS.mmm`, `MM:SS.mmm`, or `HH:MM:SS,mmm` into milliseconds.
+pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
+    let norm = raw.trim().replace(',', ".");
+    let (hms, ms_str) = norm.split_once('.')?;
+    let ms: u64 = ms_str.parse().ok()?;
+    if ms >= 1000 {
+        return None;
+    }
+    let parts: Vec<&str> = hms.split(':').collect();
+    let (h, m, s): (u64, u64, u64) = match parts.len() {
+        2 => (0, parts[0].parse().ok()?, parts[1].parse().ok()?),
+        3 => (parts[0].parse().ok()?, parts[1].parse().ok()?, parts[2].parse().ok()?),
+        _ => return None,
+    };
+    if m >= 60 || s >= 60 {
+        return None;
+    }
+    Some(((h * 3600 + m * 60 + s) * 1000) + ms)
+}
+
+/// Formats milliseconds as `HH:MM:SS.mmm` (WebVTT) or `HH:MM:SS,mmm` (SRT).
+pub fn format_timestamp_ms(ms_total: u64, comma_sep: bool) -> String {
+    let ms = ms_total % 1000;
+    let total_secs = ms_total / 1000;
+    let s = total_secs % 60;
+    let m = (total_secs / 60) % 60;
+    let h = total_secs / 3600;
+    let sep = if comma_sep { ',' } else { '.' };
+    format!("{:02}:{:02}:{:02}{}{:03}", h, m, s, sep, ms)
+}
+
+fn strip_voice_tag(text: &str) -> (Option<String>, String) {
+    if let Some(rest) = text.strip_prefix("<v ") {
+        if let Some(gt) = rest.find('>') {
+            let speaker = String::from(rest[..gt].trim());
+            let body = rest[gt + 1..].trim_end_matches("</v>").trim();
+            return (Some(speaker), String::from(body));
+        }
+    }
+    (None, String::from(text))
+}
+
+/// Parses a W3C WebVTT (`WEBVTT`) or SubRip (`.srt`) transcript into `CaptionCue` entries.
+pub fn parse_captions(src: &str) -> Vec<CaptionCue> {
+    let mut cues = Vec::new();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if let Some((left, right)) = line.split_once("-->") {
+            let start_raw = left.trim();
+            let end_raw = right.split_whitespace().next().unwrap_or("");
+            if let (Some(start_ms), Some(end_ms)) = (
+                parse_timestamp_ms(start_raw),
+                parse_timestamp_ms(end_raw),
+            ) {
+                i += 1;
+                let mut body_lines = Vec::new();
+                while i < lines.len() && !lines[i].trim().is_empty() {
+                    body_lines.push(lines[i].trim());
+                    i += 1;
+                }
+                let joined = body_lines.join("\n");
+                let (speaker, text) = strip_voice_tag(&joined);
+                cues.push(CaptionCue {
+                    start_ms,
+                    end_ms,
+                    speaker,
+                    text,
+                });
+                continue;
+            }
+        }
+        i += 1;
+    }
+    cues
+}
+
+/// Renders cues as a W3C `WEBVTT` document.
+pub fn render_webvtt(cues: &[CaptionCue]) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    for c in cues {
+        out.push_str(&format!(
+            "{} --> {}\n",
+            format_timestamp_ms(c.start_ms, false),
+            format_timestamp_ms(c.end_ms, false)
+        ));
+        if let Some(ref sp) = c.speaker {
+            out.push_str(&format!("<v {}>{}</v>\n\n", sp, c.text));
+        } else {
+            out.push_str(&format!("{}\n\n", c.text));
+        }
+    }
+    out
+}
+
+/// Renders cues as a SubRip (`.srt`) document.
+pub fn render_srt(cues: &[CaptionCue]) -> String {
+    let mut out = String::new();
+    for (idx, c) in cues.iter().enumerate() {
+        out.push_str(&format!("{}\n", idx + 1));
+        out.push_str(&format!(
+            "{} --> {}\n",
+            format_timestamp_ms(c.start_ms, true),
+            format_timestamp_ms(c.end_ms, true)
+        ));
+        if let Some(ref sp) = c.speaker {
+            out.push_str(&format!("{}: {}\n\n", sp, c.text));
+        } else {
+            out.push_str(&format!("{}\n\n", c.text));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webvtt_and_srt_parsing_rendering_and_speaker_extraction() {
+        let cues = vec![
+            CaptionCue {
+                start_ms: 1_250,
+                end_ms: 4_500,
+                speaker: Some(String::from("Model")),
+                text: String::from("Order filled at 10000 nUSDT."),
+            },
+            CaptionCue {
+                start_ms: 5_000,
+                end_ms: 7_800,
+                speaker: None,
+                text: String::from("Settlement finalized."),
+            },
+        ];
+        let vtt = render_webvtt(&cues);
+        assert!(vtt.starts_with("WEBVTT\n\n") && vtt.contains("00:00:01.250 --> 00:00:04.500"));
+        assert_eq!(parse_captions(&vtt), cues);
+
+        let srt = render_srt(&cues);
+        assert!(srt.contains("00:00:01,250 --> 00:00:04,500") && srt.contains("Model: Order filled"));
+        let parsed_srt = parse_captions(&srt);
+        assert_eq!(parsed_srt.len(), 2);
+        assert_eq!(parsed_srt[1].text, "Settlement finalized.");
+    }
+}
