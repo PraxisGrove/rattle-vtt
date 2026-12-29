@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-vtt`: Pure-Rattle W3C WebVTT (`WEBVTT`) & SubRip (`.srt`) Timed Caption Codec.
+//! `rattle-vtt`: Production-Grade Pure-Rattle W3C WebVTT (`WEBVTT`) & SubRip (`.srt`) Codec.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Millisecond-precision timestamp parsing & formatting (`HH:MM:SS.mmm` for WebVTT, `HH:MM:SS,mmm` for SRT)
-//! - Lossless WebVTT and SubRip `.srt` cue parser, emitter, and bidirectional format converter
-//! - Speaker voice tag (`<v Speaker>`) extraction for AI speech-to-text transcripts.
+//! - Millisecond-precision timestamp parsing & formatting (`HH:MM:SS.mmm`, `MM:SS.mmm`, `HH:MM:SS,mmm`)
+//! - Full `VttDocument` parser supporting UTF-8 BOM, CRLF, `WEBVTT` title, `STYLE` blocks, `NOTE` comments,
+//!   cue identifiers, WebVTT cue settings (`align:`, `position:`, `line:`, `size:`), and `<v Speaker>` voice tags
+//! - Inline markup stripper (`<b>`, `<i>`, `<c.cls>`, inline timestamps `<00:01.000>`), time shifting,
+//!   overlap/ordering validator, and bidirectional WebVTT <-> SRT conversion.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -21,10 +23,37 @@ pub struct CaptionCue {
     pub text: String,
 }
 
+/// Extended WebVTT cue preserving optional identifier and layout settings (`align:middle line:80%`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VttCue {
+    pub id: Option<String>,
+    pub cue: CaptionCue,
+    pub settings: Vec<(String, String)>,
+}
+
+/// Parsed W3C WebVTT document including styles, notes, and rich cues.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VttDocument {
+    pub title: Option<String>,
+    pub styles: Vec<String>,
+    pub notes: Vec<String>,
+    pub cues: Vec<VttCue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CueIssue {
+    InvertedRange { index: usize, start_ms: u64, end_ms: u64 },
+    OutOfOrder { prev_index: usize, index: usize },
+    Overlap { prev_index: usize, index: usize, overlap_ms: u64 },
+}
+
 /// Parses `HH:MM:SS.mmm`, `MM:SS.mmm`, or `HH:MM:SS,mmm` into milliseconds.
 pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
     let norm = raw.trim().replace(',', ".");
     let (hms, ms_str) = norm.split_once('.')?;
+    if ms_str.len() != 3 || !ms_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let ms: u64 = ms_str.parse().ok()?;
     if ms >= 1000 {
         return None;
@@ -63,20 +92,101 @@ fn strip_voice_tag(text: &str) -> (Option<String>, String) {
     (None, String::from(text))
 }
 
-/// Parses a W3C WebVTT (`WEBVTT`) or SubRip (`.srt`) transcript into `CaptionCue` entries.
-pub fn parse_captions(src: &str) -> Vec<CaptionCue> {
-    let mut cues = Vec::new();
-    let lines: Vec<&str> = src.lines().collect();
+/// Strips inline WebVTT/SRT markup tags (`<b>`, `<i>`, `<c.cls>`, `<v ...>`, `<00:01.000>`)
+/// and decodes common HTML entities (`&amp;`, `&lt;`, `&gt;`, `&nbsp;`).
+pub fn strip_inline_markup(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => plain.push(c),
+            _ => {}
+        }
+    }
+    plain
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+/// Parses a full W3C WebVTT document preserving `STYLE` blocks, `NOTE` comments, cue IDs, and settings.
+pub fn parse_webvtt_document(src: &str) -> VttDocument {
+    let cleaned = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut doc = VttDocument::default();
+    let lines: Vec<&str> = cleaned.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut i = 0usize;
+
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1;
+    }
+    if i < lines.len() && lines[i].starts_with("WEBVTT") {
+        let rest = lines[i].strip_prefix("WEBVTT").unwrap().trim();
+        let rest = rest.strip_prefix('-').map(|s| s.trim()).unwrap_or(rest);
+        if !rest.is_empty() {
+            doc.title = Some(String::from(rest));
+        }
+        i += 1;
+    }
+
     while i < lines.len() {
         let line = lines[i].trim();
-        if let Some((left, right)) = line.split_once("-->") {
+        if line.is_empty() {
+            i += 1;
+            continue;
+        }
+        if line.starts_with("NOTE") {
+            let mut block = Vec::new();
+            let first = line.strip_prefix("NOTE").unwrap().trim();
+            if !first.is_empty() {
+                block.push(first);
+            }
+            i += 1;
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                block.push(lines[i].trim());
+                i += 1;
+            }
+            doc.notes.push(block.join("\n"));
+            continue;
+        }
+        if line == "STYLE" {
+            i += 1;
+            let mut css = Vec::new();
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                css.push(lines[i]);
+                i += 1;
+            }
+            doc.styles.push(css.join("\n"));
+            continue;
+        }
+        // Optional cue identifier line immediately preceding a timing line
+        let mut cue_id = None;
+        let timing_line = if line.contains("-->") {
+            line
+        } else if i + 1 < lines.len() && lines[i + 1].contains("-->") {
+            cue_id = Some(String::from(line));
+            i += 1;
+            lines[i].trim()
+        } else {
+            i += 1;
+            continue;
+        };
+
+        if let Some((left, right)) = timing_line.split_once("-->") {
             let start_raw = left.trim();
-            let end_raw = right.split_whitespace().next().unwrap_or("");
-            if let (Some(start_ms), Some(end_ms)) = (
-                parse_timestamp_ms(start_raw),
-                parse_timestamp_ms(end_raw),
-            ) {
+            let mut right_parts = right.split_whitespace();
+            let end_raw = right_parts.next().unwrap_or("");
+            if let (Some(start_ms), Some(end_ms)) =
+                (parse_timestamp_ms(start_raw), parse_timestamp_ms(end_raw))
+            {
+                let mut settings = Vec::new();
+                for tok in right_parts {
+                    if let Some((k, v)) = tok.split_once(':') {
+                        settings.push((String::from(k), String::from(v)));
+                    }
+                }
                 i += 1;
                 let mut body_lines = Vec::new();
                 while i < lines.len() && !lines[i].trim().is_empty() {
@@ -85,18 +195,82 @@ pub fn parse_captions(src: &str) -> Vec<CaptionCue> {
                 }
                 let joined = body_lines.join("\n");
                 let (speaker, text) = strip_voice_tag(&joined);
-                cues.push(CaptionCue {
-                    start_ms,
-                    end_ms,
-                    speaker,
-                    text,
+                doc.cues.push(VttCue {
+                    id: cue_id,
+                    cue: CaptionCue {
+                        start_ms,
+                        end_ms,
+                        speaker,
+                        text,
+                    },
+                    settings,
                 });
                 continue;
             }
         }
         i += 1;
     }
-    cues
+    doc
+}
+
+/// Parses a W3C WebVTT (`WEBVTT`) or SubRip (`.srt`) transcript into `CaptionCue` entries.
+pub fn parse_captions(src: &str) -> Vec<CaptionCue> {
+    parse_webvtt_document(src)
+        .cues
+        .into_iter()
+        .map(|vc| vc.cue)
+        .collect()
+}
+
+/// Shifts all cue start/end timestamps by `delta_ms` (clamped safely at `0`).
+pub fn shift_cues(cues: &[CaptionCue], delta_ms: i64) -> Vec<CaptionCue> {
+    cues.iter()
+        .map(|c| {
+            let shift = |t: u64| -> u64 {
+                if delta_ms >= 0 {
+                    t.saturating_add(delta_ms as u64)
+                } else {
+                    t.saturating_sub(delta_ms.unsigned_abs())
+                }
+            };
+            CaptionCue {
+                start_ms: shift(c.start_ms),
+                end_ms: shift(c.end_ms),
+                speaker: c.speaker.clone(),
+                text: c.text.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Validates cue intervals for inverted ranges, non-monotonic starts, and overlaps.
+pub fn validate_cues(cues: &[CaptionCue]) -> Vec<CueIssue> {
+    let mut issues = Vec::new();
+    for (idx, c) in cues.iter().enumerate() {
+        if c.end_ms < c.start_ms {
+            issues.push(CueIssue::InvertedRange {
+                index: idx,
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+            });
+        }
+        if idx > 0 {
+            let prev = &cues[idx - 1];
+            if c.start_ms < prev.start_ms {
+                issues.push(CueIssue::OutOfOrder {
+                    prev_index: idx - 1,
+                    index: idx,
+                });
+            } else if c.start_ms < prev.end_ms {
+                issues.push(CueIssue::Overlap {
+                    prev_index: idx - 1,
+                    index: idx,
+                    overlap_ms: prev.end_ms - c.start_ms,
+                });
+            }
+        }
+    }
+    issues
 }
 
 /// Renders cues as a W3C `WEBVTT` document.
@@ -165,5 +339,76 @@ mod tests {
         let parsed_srt = parse_captions(&srt);
         assert_eq!(parsed_srt.len(), 2);
         assert_eq!(parsed_srt[1].text, "Settlement finalized.");
+    }
+
+    #[test]
+    fn rich_webvtt_document_bom_crlf_styles_notes_ids_and_settings() {
+        let raw = "\u{feff}WEBVTT - Earnings Call\r\n\r\nSTYLE\r\n::cue { color: white; }\r\n\r\nNOTE Audited transcript\r\nSecond note line\r\n\r\ncue-intro\r\n01:02.345 --> 01:05.500 align:middle line:85%\r\n<v Host>Welcome <b>everyone</b> &amp; traders</v>\r\n";
+        let doc = parse_webvtt_document(raw);
+        assert_eq!(doc.title.as_deref(), Some("Earnings Call"));
+        assert_eq!(doc.styles.len(), 1);
+        assert!(doc.styles[0].contains("color: white"));
+        assert_eq!(doc.notes, vec![String::from("Audited transcript\nSecond note line")]);
+        assert_eq!(doc.cues.len(), 1);
+        assert_eq!(doc.cues[0].id.as_deref(), Some("cue-intro"));
+        assert_eq!(doc.cues[0].cue.start_ms, 62_345);
+        assert_eq!(doc.cues[0].cue.speaker.as_deref(), Some("Host"));
+        assert_eq!(
+            doc.cues[0].settings,
+            vec![
+                (String::from("align"), String::from("middle")),
+                (String::from("line"), String::from("85%")),
+            ]
+        );
+        assert_eq!(strip_inline_markup(&doc.cues[0].cue.text), "Welcome everyone & traders");
+    }
+
+    #[test]
+    fn timestamp_validation_rejects_malformed_minutes_seconds_and_millis() {
+        assert_eq!(parse_timestamp_ms("00:59:59.999"), Some(3_599_999));
+        assert_eq!(parse_timestamp_ms("02:10.005"), Some(130_005));
+        assert!(parse_timestamp_ms("00:60:00.000").is_none());
+        assert!(parse_timestamp_ms("00:00:60.000").is_none());
+        assert!(parse_timestamp_ms("00:00:01.12").is_none());
+        assert!(parse_timestamp_ms("00:00:01.1000").is_none());
+        assert!(parse_timestamp_ms("not-a-timestamp").is_none());
+    }
+
+    #[test]
+    fn shift_cues_positive_and_clamped_negative() {
+        let cues = vec![CaptionCue {
+            start_ms: 1_000,
+            end_ms: 2_500,
+            speaker: None,
+            text: String::from("hi"),
+        }];
+        let fwd = shift_cues(&cues, 500);
+        assert_eq!((fwd[0].start_ms, fwd[0].end_ms), (1_500, 3_000));
+        let back = shift_cues(&cues, -1_500);
+        assert_eq!((back[0].start_ms, back[0].end_ms), (0, 1_000));
+    }
+
+    #[test]
+    fn validate_cues_detects_inversions_overlaps_and_disorder() {
+        let bad = vec![
+            CaptionCue { start_ms: 2_000, end_ms: 1_000, speaker: None, text: String::from("a") },
+            CaptionCue { start_ms: 1_500, end_ms: 4_000, speaker: None, text: String::from("b") },
+            CaptionCue { start_ms: 3_200, end_ms: 5_000, speaker: None, text: String::from("c") },
+        ];
+        let issues = validate_cues(&bad);
+        assert_eq!(
+            issues,
+            vec![
+                CueIssue::InvertedRange { index: 0, start_ms: 2_000, end_ms: 1_000 },
+                CueIssue::OutOfOrder { prev_index: 0, index: 1 },
+                CueIssue::Overlap { prev_index: 1, index: 2, overlap_ms: 800 },
+            ]
+        );
+    }
+
+    #[test]
+    fn strip_inline_markup_removes_karaoke_timestamps_and_classes() {
+        let s = "<c.cyan>Hello</c> <00:00:01.500><i>world</i> &lt;ok&gt;&nbsp;!";
+        assert_eq!(strip_inline_markup(s), "Hello world <ok> !");
     }
 }
